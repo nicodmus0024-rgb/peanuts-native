@@ -7,13 +7,13 @@
 # each stored as it is when the two lengths are equal, else a RefPack-like stream that the game's own `unref` (main+0xc77ee8 in 1.0.3, called by DecodeBuffer::Decode) decodes; unref() below is that function, op for op.
 # The game's shaders are BNSH files inside its .nnx_shaders resources (a '.CC4HSER' resource header), read by shader_split.py's scan_blob (ttdat_jobs, ttdat_shaders).
 # Usage: ttdat.py <file.DAT> lists the files (offset, stored length, length, compressed, path).
-import struct, sys, os
+import struct, sys, os, zlib
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import open
 
 SIG = b'.CC40TAD'
 PACKED = 0x80000000
-RFPK, ZIPX = b'RFPK', b'ZIPX'
+RFPK, ZIPX, OODL, DFLT = b'RFPK', b'ZIPX', b'OODL', b'DFLT'
 
 
 def index_at(head):
@@ -45,7 +45,33 @@ def files(path):
         f.seek(at[0]); b = f.read(at[1] + 4)
     _, sig, ver, _, nfiles, nnames, nsize = struct.unpack_from('>I8siIIII', b)
     if sig != SIG: raise ValueError(f'no {SIG.decode()} index')
-    if ver != -11: raise ValueError(f'index version {ver}: only -11 is known')
+    if ver in (-12, -13):
+        def h64(nm):
+            v = 0xcbf29ce484222325
+            for ch in nm.replace('/', '\\').lstrip('\\').upper().encode('utf-8'):
+                v = ((v ^ ch) * 1099511628211) & 0xffffffffffffffff
+            return v
+        na = 0x20 + nsize + 4
+        fa = na + 12 * nnames + 8
+        ha = fa + 16 * nfiles
+        hs = {struct.unpack_from('>Q', b, ha + 8 * i)[0]: i for i in range(nfiles)}
+        fld, out = {0: ''}, []
+        for i in range(nnames):
+            no, par, _, _, fid = struct.unpack_from('>I4H', b, na + 12 * i)
+            if no == 0xffffffff: continue
+            nm = b[0x20 + no:b.index(b'\0', 0x20 + no)].decode('utf-8')
+            full = fld[par] + nm
+            if not fid and i != nnames - 1:
+                fld[i] = full + '/'
+                continue
+            if not full.lower().endswith('.nnx_shaders'): continue
+            key = h64(full)
+            if key not in hs: raise ValueError(f'{full}: no matching CC4 file hash')
+            enc, stored, raw = struct.unpack_from('>QII', b, fa + 16 * hs[key])
+            at = enc & 0x00ffffffffffffff if ver == -13 else enc
+            out.append((full, at, stored, raw & ~PACKED, True))
+        return out
+    if ver != -11: raise ValueError(f'index version {ver}: only -11/-12/-13 are known')
     st = b[0x20:0x20 + nsize]
     t = 0x20 + nsize
     ents = [struct.unpack_from('>HHIHH', b, t + 12 * i) for i in range(nnames)]
@@ -117,7 +143,18 @@ def rc4(key, data):
     return out
 
 
-def unpack(b, size):
+def _inflate_dflt(data, size):
+    hdr = data[0] & 7
+    if hdr == 1: data = bytes([data[0] | 4]) + data[1:]
+    elif hdr != 3: raise ValueError(f'unsupported DFLT block header {hdr:#x}')
+    dec = zlib.decompressobj(-15)
+    out = dec.decompress(data, size + 1)
+    if not dec.eof or dec.unused_data or len(out) != size:
+        raise ValueError('DFLT stream disagrees with chunk length')
+    return out
+
+
+def unpack(b, size, oodle=None):
     """A compressed file's stored bytes → its bytes: 'RFPK' chunks (unref), or 'ZIPX' chunks {u32 stored length, u32 length, the bytes RC4-encrypted with the 4 bytes of the
     length as the key} (DecodeBuffer::Decode's mode 6; the game's .txt files)"""
     out = bytearray(); i = 0
@@ -127,20 +164,29 @@ def unpack(b, size):
         z, u = struct.unpack_from('<II', b, i + 4)
         if tag == RFPK: out += b[i + 12:i + 12 + z] if z == u else unref(b[i + 12:i + 12 + z], u)   # a chunk that would not shrink is stored (Decode: memcpy)
         elif tag == ZIPX and z == u: out += rc4(struct.pack('<I', u), b[i + 12:i + 12 + z])
+        elif tag == DFLT: out += b[i + 12:i + 12 + z] if z == u else _inflate_dflt(b[i + 12:i + 12 + z], u)
+        elif tag == OODL:
+            if z == u: out += b[i + 12:i + 12 + z]
+            else:
+                if oodle is None: raise ValueError('OODL chunk needs Oodle decoder')
+                dec = oodle(b[i + 12:i + 12 + z], u)
+                if dec is None or len(dec) != u: raise ValueError(f'OODL decode failed ({z} -> {u})')
+                out += dec
         else: raise ValueError(f'chunk {tag!r} at {i}: not known')
         i += 12 + z
     if len(out) != size: raise ValueError(f'{len(out)} bytes decoded, the index says {size}')
     return bytes(out)
 
 
-def read(path, e, f=None):
+def read(path, e, f=None, oodle=None):
     """One file (an entry of files()) → its bytes"""
     _, off, stored, size, packed = e
     if f is None:
         with open(path, 'rb') as g: g.seek(off); b = g.read(stored)
     else: f.seek(off); b = f.read(stored)
     if len(b) != stored: raise ValueError(f'{len(b)} of {stored} bytes')
-    return unpack(b, size) if packed else b
+    if packed and b[:4] not in (RFPK, ZIPX, DFLT, OODL) and len(b) == size: return b
+    return unpack(b, size, oodle=oodle) if packed else b
 
 
 if __name__ == '__main__':

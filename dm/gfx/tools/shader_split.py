@@ -1373,14 +1373,70 @@ def ttdat_jobs(files, parts=64):
         if cur: jobs.append((p, r, (TTDAT, tuple(cur))))
     return jobs, {p for p, _, _ in dats}
 
+def _tt_adjacent_shader(d, c, start=0, end=None, require_compute_exit=False):
+    end = len(d) if end is None else end
+    if c < start or c + 0x760 > end: return None
+    cn, kn = struct.unpack_from('<I', d, c + 0x20)[0], struct.unpack_from('<I', d, c + 0x704)[0]
+    if cn < 0x760 or c + cn > end or kn < 8: return None
+    ctl, candidates = d[c:c + cn], []
+    def has_exit(st, code):
+        s = 0x100 if code[:4] == CS_MAGIC else 0
+        c1 = struct.unpack_from('<I', ctl, 0x700)[0]
+        e = c1 if s < c1 <= len(code) else len(code)
+        return st == 'cs' and all(struct.unpack_from('<Q', code, i)[0] >> 63 == 0 for i in range(s, e - 7, 32)) and any(
+            struct.unpack_from('<Q', code, i)[0] >> 52 == 0xe30 for i in range(s, e - 7, 8) if (i - s) % 32)
+    aligned = (c + cn + 15) & ~15
+    offs = [c + cn]
+    if aligned != c + cn and not c & 3 and (not any(d[c + cn:aligned]) or d[aligned:aligned + 4] in (GFX_MAGIC, CS_MAGIC)):
+        offs.append(aligned)
+    offs.append(c - kn)
+    for k in dict.fromkeys(offs):
+        if k < start or k + kn > end: continue
+        code = d[k:k + kn]
+        if CTL_MAGIC in code: continue
+        st = glslc_stage(ctl, code)
+        if st == 'cs' and code[:4] != CS_MAGIC and (not any(code) or ((c & 3 or require_compute_exit) and not has_exit(st, code))): continue
+        if st and not check('adjacent shader', st, ctl, code): candidates.append((k, st, ctl, code))
+    if len(candidates) > 1:
+        headed = [v for v in candidates if v[3][:4] in (GFX_MAGIC, CS_MAGIC)]
+        if len(headed) == 1: return headed[0]
+        candidates = [v for v in candidates if has_exit(v[1], v[3])]
+    return candidates[0] if len(candidates) == 1 else None
+
+def ttdat_programs(data, label):
+    found = glslc_shaders(data, label, need=False)
+    seen = {ctl for _, _, ctl, _ in found}
+    controls = [m.start() for m in re.finditer(re.escape(CTL_MAGIC), data)]
+    for i, c in enumerate(controls):
+        if c + 0x760 > len(data): continue
+        cn, kn = struct.unpack_from('<I', data, c + 0x20)[0], struct.unpack_from('<I', data, c + 0x704)[0]
+        if cn >= 0x760 and c + cn <= len(data) and data[c:c + cn] in seen: continue
+        end = controls[i + 1] if i + 1 < len(controls) else len(data)
+        cand = _tt_adjacent_shader(data, c, 0, end, require_compute_exit=False)
+        if cand is None and cn >= 0x760 and c + cn <= len(data) and kn >= 0x80:
+            ctl = data[c:c + cn]
+            cands = []
+            for m in re.finditer(b'[xy]\x56\x34\x12', data[c + cn:end]):
+                k = c + cn + m.start()
+                if k + kn > end: continue
+                code = data[k:k + kn]; st = glslc_stage(ctl, code)
+                if st and not check(label, st, ctl, code): cands.append((k, st, ctl, code))
+            if len(cands) == 1: cand = cands[0]
+        if cand is not None:
+            _, st, ctl, code = cand
+            found.append((f'{label}#RAW@{c:#x}', st, ctl, code))
+    return found
+
 def ttdat_shaders(path, rel, ents, out):
     """A range of a DAT archive's files (ttdat_jobs), each decoded (RFPK / ZIPX chunks, or stored) and scanned like a loose file; labels /<DAT>/<path in the archive>"""
     import ttdat
     with open(path, 'rb') as f:
         for e in ents:
-            try: d = ttdat.read(path, e, f)
+            try: d = ttdat.read(path, e, f, oodle=lambda c, n: oodle_ask(c, n)[0])
             except ValueError as x: print(f'[RED] /{rel}/{e[0]}: {x}; not scanned', flush=True); continue
-            scan_blob(d, f'/{rel}/{e[0]}', out)
+            got = ttdat_programs(d, f'/{rel}/{e[0]}') if e[0].lower().endswith('.nnx_shaders') else []
+            if got: out.extend(got)
+            else: scan_blob(d, f'/{rel}/{e[0]}', out)
 
 # PEANUTS: Split Diablo III packages by byte range.
 D3CPK = b'D3CPK'   # job tag of a Diablo III package's byte range (d3cpk_jobs)
